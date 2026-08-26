@@ -2,13 +2,16 @@
 """
 Weekly Stock Growth Screener -> Telegram
 
-Screens a defined universe of US, European, and Asian large/mid-cap stocks
-for consistent revenue & earnings growth trends, ranks them, and sends the
-top candidates per region to a Telegram chat.
+Screens a defined universe of US, European, and Asian large/mid-cap stocks,
+combines historical revenue/earnings growth trends with forward-looking
+signals (analyst growth estimates, price target upside) into a single
+"growth potential" score, and sends the top 50 ranked candidates (pooled
+across all regions) to a Telegram chat.
 
-This is a QUANTITATIVE SCREENING TOOL based on historical financial data.
-It is NOT financial advice. Past growth does not guarantee future returns.
-Always do your own research before buying anything.
+This is a QUANTITATIVE SCREENING TOOL based on historical financial data
+and analyst estimates. It is NOT financial advice. Past growth and analyst
+estimates do not guarantee future returns. Always do your own research
+before buying anything.
 
 Setup: see README.md in this folder.
 """
@@ -32,9 +35,10 @@ log = logging.getLogger("growth_bot")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-TOP_N_PER_REGION = 5          # how many stocks to report per region
+TOP_N_OVERALL = 50            # how many stocks to report, combined across all regions
 MIN_YEARS_OF_DATA = 3         # minimum annual periods required to score a stock
 REQUEST_DELAY_SECONDS = 1.0   # be polite to Yahoo Finance, avoid throttling
+TELEGRAM_CHUNK_SIZE = 3500    # Telegram's limit is 4096 chars; stay safely under it
 
 # Universe of tickers to screen, grouped by region.
 # Yahoo Finance ticker suffixes: .DE=Germany, .PA=Paris, .AS=Amsterdam,
@@ -228,6 +232,17 @@ def get_growth_profile(ticker_symbol):
         info = tk.info or {}
         name = info.get("shortName") or ticker_symbol
 
+        # Forward-looking signals, used to gauge FUTURE potential rather than
+        # just past performance. Not all tickers have all fields (especially
+        # analyst estimates for smaller/non-US names), so treat as optional.
+        forward_revenue_growth = info.get("revenueGrowth")      # trailing-quarter YoY, analyst-adjusted
+        forward_earnings_growth = info.get("earningsGrowth")    # forward-looking analyst estimate
+        current_price = info.get("currentPrice")
+        target_price = info.get("targetMeanPrice")
+        analyst_upside = None
+        if current_price and target_price and current_price > 0:
+            analyst_upside = (target_price / current_price) - 1
+
         return {
             "ticker": ticker_symbol,
             "name": name,
@@ -235,6 +250,9 @@ def get_growth_profile(ticker_symbol):
             "latest_yoy_revenue_growth": latest_yoy,
             "consistent_growth": consistent_growth,
             "net_income_cagr": net_income_cagr,
+            "forward_revenue_growth": forward_revenue_growth,
+            "forward_earnings_growth": forward_earnings_growth,
+            "analyst_upside": analyst_upside,
         }
 
     except Exception as e:
@@ -242,18 +260,33 @@ def get_growth_profile(ticker_symbol):
         return None
 
 
-def screen_region(tickers):
+def growth_potential_score(r):
+    """
+    Combines historical growth trend with forward-looking signals into a
+    single "potential to grow" score. Weighted so that consistent past
+    growth matters, but analyst-forward estimates and price target upside
+    (which reflect expectations of FUTURE growth) also pull weight, rather
+    than ranking purely on trailing performance.
+    """
+    score = 0.4 * r["revenue_cagr"]
+    if r["forward_revenue_growth"] is not None:
+        score += 0.3 * r["forward_revenue_growth"]
+    if r["forward_earnings_growth"] is not None:
+        score += 0.2 * r["forward_earnings_growth"]
+    if r["analyst_upside"] is not None:
+        score += 0.1 * r["analyst_upside"]
+    return score
+
+
+def screen_region(tickers, region_name):
     results = []
     for t in tickers:
         profile = get_growth_profile(t)
         if profile:
+            profile["region"] = region_name
             results.append(profile)
         time.sleep(REQUEST_DELAY_SECONDS)
-
-    # Require consistent (no-decline) revenue growth, then rank by CAGR
-    filtered = [r for r in results if r["consistent_growth"] and r["revenue_cagr"] > 0]
-    filtered.sort(key=lambda r: r["revenue_cagr"], reverse=True)
-    return filtered[:TOP_N_PER_REGION]
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -279,28 +312,62 @@ def send_telegram_message(text):
     return True
 
 
-def format_report(region_results):
+def send_telegram_report(full_text):
+    """
+    A top-50 list is too long for a single Telegram message (4096 char
+    limit), so split on line boundaries into safe-sized chunks and send
+    them in order.
+    """
+    lines = full_text.split("\n")
+    chunks = []
+    current = ""
+    for line in lines:
+        if len(current) + len(line) + 1 > TELEGRAM_CHUNK_SIZE:
+            chunks.append(current)
+            current = line
+        else:
+            current = f"{current}\n{line}" if current else line
+    if current:
+        chunks.append(current)
+
+    all_ok = True
+    for chunk in chunks:
+        if not send_telegram_message(chunk):
+            all_ok = False
+        time.sleep(0.5)  # avoid Telegram's own rate limiting between messages
+    return all_ok
+
+
+def format_report(ranked_stocks):
     date_str = datetime.now().strftime("%Y-%m-%d")
-    lines = [f"<b>📈 Weekly Growth Screen — {date_str}</b>", ""]
+    lines = [
+        f"<b>📈 Weekly Growth Potential Watchlist — {date_str}</b>",
+        f"Top {len(ranked_stocks)} candidates, ranked by combined historical "
+        f"+ forward-looking growth signals.",
+        "",
+    ]
 
-    for region, stocks in region_results.items():
-        lines.append(f"<b>{region}</b>")
-        if not stocks:
-            lines.append("  No candidates met the growth criteria this week.")
-        for i, s in enumerate(stocks, 1):
-            yoy = f"{s['latest_yoy_revenue_growth']*100:.1f}%" if s["latest_yoy_revenue_growth"] is not None else "n/a"
-            cagr = f"{s['revenue_cagr']*100:.1f}%"
-            ni = f"{s['net_income_cagr']*100:.1f}%" if s["net_income_cagr"] is not None else "n/a"
-            lines.append(
-                f"  {i}. <b>{s['ticker']}</b> ({s['name']}) — "
-                f"Revenue CAGR: {cagr}, Latest YoY: {yoy}, Net Income CAGR: {ni}"
-            )
-        lines.append("")
+    if not ranked_stocks:
+        lines.append("No candidates met the screening criteria this week.")
 
+    for i, s in enumerate(ranked_stocks, 1):
+        cagr = f"{s['revenue_cagr']*100:.1f}%"
+        fwd_rev = f"{s['forward_revenue_growth']*100:.1f}%" if s["forward_revenue_growth"] is not None else "n/a"
+        fwd_earn = f"{s['forward_earnings_growth']*100:.1f}%" if s["forward_earnings_growth"] is not None else "n/a"
+        upside = f"{s['analyst_upside']*100:+.1f}%" if s["analyst_upside"] is not None else "n/a"
+        lines.append(
+            f"{i}. <b>{s['ticker']}</b> ({s['name']}, {s['region']}) — "
+            f"Revenue CAGR: {cagr} | Fwd rev. growth: {fwd_rev} | "
+            f"Fwd earnings growth: {fwd_earn} | Analyst target upside: {upside}"
+        )
+
+    lines.append("")
     lines.append(
-        "⚠️ Automated quantitative screen based on historical revenue/earnings "
-        "trends. Not financial advice. Past growth ≠ future returns — do your "
-        "own research before making any decisions."
+        "⚠️ Automated quantitative screen combining historical growth trends "
+        "with analyst forward estimates and price targets. This reflects "
+        "growth POTENTIAL, not a guarantee — analyst estimates can be wrong "
+        "or biased. Not financial advice. Do your own research before making "
+        "any decisions."
     )
     return "\n".join(lines)
 
@@ -310,19 +377,30 @@ def format_report(region_results):
 # ---------------------------------------------------------------------------
 
 def main():
-    log.info("Starting weekly growth screen...")
-    region_results = {}
+    log.info("Starting weekly growth potential screen...")
+    all_results = []
     for region, tickers in UNIVERSE.items():
         log.info(f"Screening {region} ({len(tickers)} tickers)...")
-        region_results[region] = screen_region(tickers)
+        all_results.extend(screen_region(tickers, region))
 
-    report = format_report(region_results)
+    # Quality gate: revenue must have actually grown overall (positive CAGR).
+    # We don't require zero-decline consistency here (that's too strict once
+    # we're ranking for potential rather than just steady past performers).
+    candidates = [r for r in all_results if r["revenue_cagr"] > 0]
+
+    for r in candidates:
+        r["score"] = growth_potential_score(r)
+
+    candidates.sort(key=lambda r: r["score"], reverse=True)
+    top = candidates[:TOP_N_OVERALL]
+
+    report = format_report(top)
     print(report.replace("<b>", "").replace("</b>", ""))  # console preview, plain text
 
-    if send_telegram_message(report):
+    if send_telegram_report(report):
         log.info("Report sent to Telegram successfully.")
     else:
-        log.error("Report was NOT sent to Telegram. Check your credentials.")
+        log.error("Report was NOT fully sent to Telegram. Check your credentials.")
         sys.exit(1)
 
 
